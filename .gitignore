@@ -5,3 +5,4 @@ build-*/
 /.agents/
 /.aws/
 /.codex/
+avoice.code-workspace

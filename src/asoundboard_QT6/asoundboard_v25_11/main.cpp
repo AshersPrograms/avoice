@@ -35,23 +35,187 @@ QString makeTone(const QTemporaryDir &directory, int frequency)
     return stream.status() == QDataStream::Ok ? path : QString{};
 }
 
+const QString tileMime = QStringLiteral("application/x-avoice-tile");
+
+bool isSound(const QFileInfo &file)
+{
+    return QStringList{"wav", "mp3"}.contains(file.suffix().toLower());
+}
+
+bool isPicture(const QFileInfo &file)
+{
+    return QStringList{"png", "jpg", "jpeg", "webp"}.contains(file.suffix().toLower());
+}
+
+class MediaList : public QListWidget {
+protected:
+    QMimeData *mimeData(const QList<QListWidgetItem *> &items) const override
+    {
+        auto *mime = new QMimeData;
+        QList<QUrl> urls;
+        for (const auto *item : items)
+            urls.append(QUrl::fromLocalFile(item->data(Qt::UserRole).toString()));
+        mime->setUrls(urls);
+        return mime;
+    }
+};
+
+class BoardScrollArea : public QScrollArea {
+public:
+    void setPanning(bool enabled)
+    {
+        panning = enabled;
+        if (enabled)
+            QScroller::grabGesture(viewport(), QScroller::TouchGesture);
+        else
+            QScroller::ungrabGesture(viewport());
+    }
+
+protected:
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (!panning)
+            return QScrollArea::eventFilter(object, event);
+        if (event->type() == QEvent::MouseButtonPress) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton) {
+                origin = mouse->globalPosition().toPoint();
+                scrollOrigin = {horizontalScrollBar()->value(), verticalScrollBar()->value()};
+                dragging = false;
+            }
+        } else if (event->type() == QEvent::MouseMove) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            const QPoint delta = mouse->globalPosition().toPoint() - origin;
+            if ((mouse->buttons() & Qt::LeftButton)
+                && (horizontalScrollBar()->maximum() || verticalScrollBar()->maximum())
+                && (dragging || delta.manhattanLength() >= QApplication::startDragDistance())) {
+                dragging = true;
+                if (auto *button = qobject_cast<QPushButton *>(object))
+                    button->setDown(false);
+                horizontalScrollBar()->setValue(scrollOrigin.x() - delta.x());
+                verticalScrollBar()->setValue(scrollOrigin.y() - delta.y());
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease && dragging) {
+            dragging = false;
+            return true;
+        }
+        return QScrollArea::eventFilter(object, event);
+    }
+
+private:
+    QPoint origin;
+    QPoint scrollOrigin;
+    bool panning = false;
+    bool dragging = false;
+};
+
+class EditTile : public QPushButton {
+public:
+    EditTile()
+    {
+        clickTimer.setSingleShot(true);
+        connect(this, &QPushButton::clicked, this, [this] {
+            clickTimer.start(QApplication::doubleClickInterval());
+        });
+    }
+
+    QTimer clickTimer;
+    qsizetype index = -1;
+    std::function<void(const QMimeData *, qsizetype)> dropped;
+    std::function<void()> opened;
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        secondRelease = false;
+        start = event->position().toPoint();
+        QPushButton::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (index < 0 || !(event->buttons() & Qt::LeftButton)
+            || (event->position().toPoint() - start).manhattanLength() < QApplication::startDragDistance())
+            return;
+        clickTimer.stop();
+        setDown(false);
+        auto *mime = new QMimeData;
+        mime->setData(tileMime, QByteArray::number(index));
+        QPointer<QDrag> drag = new QDrag(this);
+        drag->setMimeData(mime);
+        drag->exec(Qt::MoveAction);
+        if (drag)
+            drag->deleteLater();
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            clickTimer.stop();
+            secondRelease = true;
+            setDown(false);
+            opened();
+        }
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (secondRelease && event->button() == Qt::LeftButton) {
+            secondRelease = false;
+            event->accept();
+            return;
+        }
+        QPushButton::mouseReleaseEvent(event);
+    }
+
+    void dragEnterEvent(QDragEnterEvent *event) override
+    {
+        if (dynamic_cast<EditTile *>(event->source()) && event->mimeData()->hasFormat(tileMime)) {
+            event->acceptProposedAction();
+        } else if (event->mimeData()->hasUrls() && (event->possibleActions() & Qt::CopyAction)) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+        }
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        const auto handler = dropped;
+        const auto *mime = event->mimeData();
+        if (dynamic_cast<EditTile *>(event->source()) && mime->hasFormat(tileMime)) {
+            event->acceptProposedAction();
+        } else if (mime->hasUrls() && !mime->hasFormat(tileMime) && (event->possibleActions() & Qt::CopyAction)) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+        } else {
+            event->ignore();
+            return;
+        }
+        handler(mime, index);
+    }
+
+private:
+    QPoint start;
+    bool secondRelease = false;
+};
+
 class BoardWindow : public QMainWindow {
 public:
     explicit BoardWindow(const QStringList &directories)
     {
         setWindowTitle(tr("aVoice"));
         resize(860, 560);
-        const auto data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        config = QDir(data).filePath("board.json");
-        backups = QDir(data).filePath("backups");
-        QDir().mkpath(backups);
+        dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        soundLocation = QUrl::fromLocalFile(QDir::home().filePath("Music"));
+        pictureLocation = QUrl::fromLocalFile(QDir::home().filePath("Pictures"));
         clock.start();
 
         auto *body = new QWidget;
         auto *layout = new QVBoxLayout(body);
         layout->setContentsMargins(20, 14, 20, 18);
         auto *header = new QHBoxLayout;
-        auto *title = new QLabel(tr("Soundboard"));
+        title = new QLabel(tr("Soundboard"));
         QFont titleFont = title->font();
         titleFont.setPointSize(24);
         titleFont.setBold(true);
@@ -64,79 +228,109 @@ public:
         settings->setToolButtonStyle(Qt::ToolButtonTextOnly);
         settings->setPopupMode(QToolButton::InstantPopup);
         settings->setMenu(boardMenu);
+        auto *edit = new QPushButton(tr("Edit mode"));
+        edit->setCheckable(true);
+        edit->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
+        header->addWidget(edit);
         header->addWidget(settings);
         layout->addLayout(header);
 
-        tilesArea = new QScrollArea;
+        layout->addWidget(createLayoutPanel());
+        tilesArea = new BoardScrollArea;
+        tilesArea->setPanning(true);
         tilesArea->setFrameShape(QFrame::NoFrame);
         tilesArea->setWidgetResizable(true);
-        layout->addWidget(tilesArea, 1);
+        auto *workArea = new QHBoxLayout;
+        auto *library = new QWidget;
+        auto *mediaLayout = new QVBoxLayout(library);
+        mediaLayout->addWidget(new QLabel(tr("Media")));
+        auto *browse = new QPushButton(tr("Browse folder…"));
+        mediaLayout->addWidget(browse);
+        media = new MediaList;
+        media->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        media->setDragEnabled(true);
+        media->setDefaultDropAction(Qt::CopyAction);
+        media->setAccessibleName(tr("Files to drag onto the board"));
+        mediaLayout->addWidget(media);
+        library->setMaximumWidth(250);
+        library->hide();
+        workArea->addWidget(library);
+        workArea->addWidget(tilesArea, 1);
+        layout->addLayout(workArea, 1);
+        auto *pages = new QHBoxLayout;
+        previousPage = new QPushButton(tr("Previous"));
+        nextPage = new QPushButton(tr("Next"));
+        pageLabel = new QLabel;
+        pages->addStretch();
+        pages->addWidget(previousPage);
+        pages->addWidget(pageLabel);
+        pages->addWidget(nextPage);
+        pages->addStretch();
+        layout->addLayout(pages);
+        connect(previousPage, &QPushButton::clicked, this, [this] {
+            if (page > 0) { --page; render(); }
+        });
+        connect(nextPage, &QPushButton::clicked, this, [this] {
+            if (page + 1 < pageCount()) { ++page; render(); }
+        });
+        connect(browse, &QPushButton::clicked, this, [this] {
+            const auto folder = QFileDialog::getExistingDirectory(this, tr("Browse media"), soundLocation.toLocalFile());
+            if (!folder.isEmpty())
+                loadMedia(folder);
+        });
+        connect(edit, &QPushButton::toggled, this, [this, library, edit](bool enabled) {
+            editing = enabled;
+            tilesArea->setPanning(!enabled);
+            layoutPanel->setVisible(enabled);
+            library->setVisible(enabled);
+            edit->setText(enabled ? tr("Done editing") : tr("Edit mode"));
+            if (enabled)
+                statusBar()->showMessage(tr("Drag files onto a tile or double-click a tile to edit."));
+            else
+                statusBar()->clearMessage();
+            render();
+        });
         setCentralWidget(body);
         setStyleSheet(QStringLiteral(
             "QMainWindow, QScrollArea, QWidget#boardSurface { background: #f1f5f5; color: #123238; }"
+            "QMainWindow QLabel, QStatusBar { color: #123238; }"
             "QPushButton[boardTile=true] { background: white; color: #123238; border: 2px solid #a9c7c5;"
-            "border-radius: 14px; padding: 10px; font-size: 20px; font-weight: 600; }"
+            "border-radius: 14px; padding: 10px; }"
             "QPushButton[boardTile=true]:focus { border-color: #145b60; }"
             "QPushButton[boardTile=true]:pressed { background: #c8e7e0; }"
+            "QPushButton[emptyTile=true] { background: #e6efee; border-style: dashed; font-size: 14px; }"
             "QToolButton { padding: 8px; }"));
 
-        addAction(tr("Add sound"), QKeySequence(Qt::CTRL | Qt::Key_N), [this] { editTile(-1); });
-        addAction(tr("Import sound folder"), QKeySequence(Qt::CTRL | Qt::Key_I), [this] {
-            const auto folder = QFileDialog::getExistingDirectory(this, tr("Import sound folder"));
-            if (folder.isEmpty())
+        addAction(tr("Import a directory…"), QKeySequence(Qt::CTRL | Qt::Key_I), [this] {
+            const auto folder = QFileDialog::getExistingDirectory(this, tr("Import a directory"), soundLocation.toLocalFile());
+            if (!folder.isEmpty())
+                importFolder(folder);
+        });
+        addAction(tr("Import separate sound and picture folders…"), {}, [this] {
+            const auto sounds = QFileDialog::getExistingDirectory(this, tr("Sound folder"), soundLocation.toLocalFile());
+            if (sounds.isEmpty())
                 return;
-            Board next = board;
-            appendFolder(next, folder);
-            if (next.tiles.size() == board.tiles.size())
-                statusBar()->showMessage(tr("No new WAV or MP3 files in this folder."), 5000);
-            else
-                save(next);
+            const auto pictures = QFileDialog::getExistingDirectory(this, tr("Picture folder"), pictureLocation.toLocalFile());
+            if (!pictures.isEmpty())
+                importFolder(sounds, pictures);
         });
-        if (QDir(legacyDirectory).exists()) {
-            addAction(tr("Import A Sound Board library"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I), [this] {
-                Board next = board;
-                appendFolder(next, legacyDirectory);
-                if (next.tiles.size() != board.tiles.size())
-                    save(next);
-                else
-                    statusBar()->showMessage(tr("No new sounds to import."), 5000);
-            });
-        }
-        addAction(tr("Tile controls"), QKeySequence(Qt::CTRL | Qt::Key_E), [this] {
-            if (board.tiles.isEmpty())
-                return;
-            QStringList labels;
-            for (qsizetype i = 0; i < board.tiles.size(); ++i)
-                labels << tr("%1. %2").arg(i + 1).arg(board.tiles[i].label);
-            bool ok = false;
-            const auto selected = QInputDialog::getItem(this, tr("Tile controls"), tr("Tile"), labels, 0, false, &ok);
-            if (ok)
-                editTile(labels.indexOf(selected));
+        if (QDir(legacyDirectory).exists())
+            addAction(tr("Import A Sound Board library"), {}, [this] { importFolder(legacyDirectory); });
+        addAction(tr("Layout and appearance"), QKeySequence(Qt::CTRL | Qt::Key_L), [this] {
+            layoutPanel->setVisible(!layoutPanel->isVisible());
+            if (layoutPanel->isVisible())
+                columnsControl->setFocus();
         });
-        addAction(tr("Columns"), QKeySequence(Qt::CTRL | Qt::Key_L), [this] {
-            bool ok = false;
-            const int columns = QInputDialog::getInt(this, tr("Board layout"), tr("Columns"), board.columns, 1, 8, 1, &ok);
-            if (ok && columns != board.columns) {
-                Board next = board;
-                next.columns = columns;
-                save(next);
-            }
-        });
+        addAction(tr("Switch profile…"), {}, [this] { switchProfile(); });
+        addAction(tr("New profile…"), {}, [this] { nameProfile(true); });
+        addAction(tr("Rename profile…"), {}, [this] { nameProfile(false); });
+        addAction(tr("Archive profile…"), {}, [this] { archiveProfile(); });
+        addAction(tr("Export board package…"), {}, [this] { exportBoard(); });
+        addAction(tr("Open board package…"), {}, [this] { openPackage(); });
         addAction(tr("Restore a backup"), QKeySequence(Qt::CTRL | Qt::Key_R), [this] { restore(); });
 
-        QString error;
-        if (QFile::exists(config)) {
-            if (!readBoard(config, board, error)) {
-                damagedConfig = true;
-                statusBar()->showMessage(tr("Board could not be loaded. Choose Restore a backup from Settings."));
-            }
-        } else {
-            board.tiles = {
-                {tr("Soft chime"), demoPrefix + "440", {}, 65},
-                {tr("High chime"), demoPrefix + "660", {}, 65, Playback::WaitForFinish},
-                {tr("Low chime"), demoPrefix + "330", {}, 65, Playback::Cooldown}
-            };
-        }
+        const auto lastProfile = preferences.value("activeProfile").toString();
+        activateProfile(profileIds().contains(lastProfile) ? lastProfile : QString{});
         if (!directories.isEmpty()) {
             Board next;
             next.columns = board.columns;
@@ -150,15 +344,36 @@ public:
 
 private:
     Board board;
+    QSettings preferences;
+    QString dataRoot;
+    QString profileId;
+    QLabel *title = nullptr;
     QString config;
     QString backups;
+    QString mediaRoot;
+    QUrl soundLocation;
+    QUrl pictureLocation;
+    MediaList *media = nullptr;
+    QLabel *pageLabel = nullptr;
+    QPushButton *previousPage = nullptr;
+    QPushButton *nextPage = nullptr;
+    qsizetype page = 0;
+    bool editing = false;
     const QString legacyDirectory = QStringLiteral("/usr/share/ashersprograms/asoundboard/snd");
     QTemporaryDir tones;
     QHash<QString, QString> toneFiles;
     QElapsedTimer clock;
     QHash<QPushButton *, qint64> lastPress;
     QHash<QPushButton *, int> active;
-    QScrollArea *tilesArea = nullptr;
+    BoardScrollArea *tilesArea = nullptr;
+    QWidget *layoutPanel = nullptr;
+    QSpinBox *rowsControl = nullptr;
+    QSpinBox *columnsControl = nullptr;
+    QSpinBox *fontControl = nullptr;
+    QSpinBox *widthControl = nullptr;
+    QSpinBox *heightControl = nullptr;
+    QComboBox *wordControl = nullptr;
+    QComboBox *sizeControl = nullptr;
     QMenu *boardMenu = nullptr;
     bool damagedConfig = false;
 
@@ -170,60 +385,403 @@ private:
         connect(item, &QAction::triggered, this, std::move(action));
     }
 
-    static void appendFolder(Board &next, const QString &path)
+    QString profileName(const QString &id) const
+    {
+        return id.isEmpty() ? tr("Default board") : preferences.value("profiles/" + id).toString();
+    }
+
+    QStringList profileIds()
+    {
+        preferences.beginGroup("profiles");
+        auto ids = preferences.childKeys();
+        preferences.endGroup();
+        return ids;
+    }
+
+    void activateProfile(const QString &id)
+    {
+        for (auto *player : findChildren<QMediaPlayer *>(QString(), Qt::FindDirectChildrenOnly)) {
+            player->stop();
+            player->deleteLater();
+        }
+        profileId = id;
+        preferences.setValue("activeProfile", id);
+        const QDir directory(id.isEmpty() ? dataRoot : QDir(dataRoot).filePath("profiles/" + id));
+        config = directory.filePath("board.json");
+        backups = directory.filePath("backups");
+        mediaRoot = directory.filePath("media");
+        QDir().mkpath(backups);
+        title->setText(id.isEmpty() ? tr("Soundboard") : profileName(id));
+        board = {};
+        damagedConfig = false;
+        page = 0;
+        QString error;
+        if (QFile::exists(config)) {
+            if (!readBoard(config, board, error)) {
+                damagedConfig = true;
+                statusBar()->showMessage(tr("Board could not be loaded. Choose Restore a backup from Settings."));
+            }
+        } else if (id.isEmpty()) {
+            board.tiles = {
+                {tr("Soft chime"), demoPrefix + "440", {}, 65},
+                {tr("High chime"), demoPrefix + "660", {}, 65, Playback::WaitForFinish},
+                {tr("Low chime"), demoPrefix + "330", {}, 65, Playback::Cooldown}
+            };
+        }
+        render();
+    }
+
+    void switchProfile()
+    {
+        auto ids = profileIds();
+        ids.prepend(QString{});
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Switch profile"));
+        QVBoxLayout layout(&dialog);
+        QListWidget profiles;
+        profiles.setAccessibleName(tr("Profiles"));
+        for (const auto &id : ids)
+            profiles.addItem(profileName(id));
+        profiles.setCurrentRow(ids.indexOf(profileId));
+        layout.addWidget(&profiles);
+        QDialogButtonBox buttons(QDialogButtonBox::Cancel);
+        auto *open = buttons.addButton(tr("Switch"), QDialogButtonBox::AcceptRole);
+        auto *add = buttons.addButton(tr("Add profile…"), QDialogButtonBox::ActionRole);
+        layout.addWidget(&buttons);
+        connect(open, &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(&profiles, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(add, &QPushButton::clicked, &dialog, [&dialog] { dialog.done(2); });
+        const auto result = dialog.exec();
+        if (result == 2)
+            nameProfile(true);
+        else if (result == QDialog::Accepted && profiles.currentRow() >= 0
+                 && ids.at(profiles.currentRow()) != profileId)
+            activateProfile(ids.at(profiles.currentRow()));
+    }
+
+    void nameProfile(bool create)
+    {
+        if (!create && profileId.isEmpty()) {
+            statusBar()->showMessage(tr("The default board keeps its original name."), 4000);
+            return;
+        }
+        bool ok = false;
+        const auto name = QInputDialog::getText(this, create ? tr("New profile") : tr("Rename profile"),
+                                                 tr("Profile name"), QLineEdit::Normal,
+                                                 create ? QString{} : profileName(profileId), &ok).trimmed();
+        if (!ok || name.isEmpty())
+            return;
+        for (const auto &id : profileIds()) {
+            if ((create || id != profileId) && profileName(id).compare(name, Qt::CaseInsensitive) == 0) {
+                QMessageBox::information(this, tr("Profile name in use"), tr("Choose a different profile name."));
+                return;
+            }
+        }
+        if (name.compare(profileName({}), Qt::CaseInsensitive) == 0) {
+            QMessageBox::information(this, tr("Profile name in use"), tr("Choose a different profile name."));
+            return;
+        }
+        const auto id = create ? QUuid::createUuid().toString(QUuid::WithoutBraces) : profileId;
+        preferences.setValue("profiles/" + id, name);
+        if (create)
+            activateProfile(id);
+        else
+            title->setText(name);
+    }
+
+    void archiveProfile()
+    {
+        if (profileId.isEmpty()) {
+            statusBar()->showMessage(tr("Switch to a named profile to archive it."), 4000);
+            return;
+        }
+        if (QMessageBox::question(this, tr("Archive profile"),
+                                 tr("Remove %1 from the active profiles and keep its files in the archive?").arg(profileName(profileId)))
+            != QMessageBox::Yes)
+            return;
+        QDir directory(dataRoot);
+        if (!directory.mkpath("archive") || !directory.rename("profiles/" + profileId, "archive/" + profileId)) {
+            QMessageBox::warning(this, tr("Could not archive profile"), tr("The profile is still active."));
+            return;
+        }
+        preferences.setValue("archivedProfiles/" + profileId, profileName(profileId));
+        preferences.remove("profiles/" + profileId);
+        activateProfile({});
+    }
+
+    int capacity() const { return board.rows * board.columns; }
+
+    qsizetype pageCount() const
+    {
+        return editing ? board.tiles.size() / capacity() + 1
+                       : qMax<qsizetype>(1, (board.tiles.size() + capacity() - 1) / capacity());
+    }
+
+    QWidget *createLayoutPanel()
+    {
+        layoutPanel = new QWidget;
+        auto *settings = new QGridLayout(layoutPanel);
+        settings->setContentsMargins(0, 0, 0, 0);
+        const auto addControl = [&](const QString &name, QWidget *control, int index) {
+            auto *label = new QLabel(name);
+            label->setBuddy(control);
+            control->setAccessibleName(name);
+            settings->addWidget(label, index / 4, 2 * (index % 4));
+            settings->addWidget(control, index / 4, 2 * (index % 4) + 1);
+        };
+        const auto number = [](int min, int max) {
+            auto *spin = new QSpinBox;
+            spin->setRange(min, max);
+            spin->setKeyboardTracking(false);
+            return spin;
+        };
+        rowsControl = number(1, 8);
+        columnsControl = number(1, 8);
+        fontControl = number(8, 48);
+        fontControl->setSuffix(tr(" pt"));
+        wordControl = new QComboBox;
+        wordControl->addItems({tr("Right"), tr("Left"), tr("Top"), tr("Below"), tr("Hidden")});
+        sizeControl = new QComboBox;
+        sizeControl->addItems({tr("Fit available space"), tr("Fixed size")});
+        widthControl = number(64, 600);
+        heightControl = number(64, 600);
+        widthControl->setSuffix(tr(" px"));
+        heightControl->setSuffix(tr(" px"));
+        addControl(tr("Rows"), rowsControl, 0);
+        addControl(tr("Columns"), columnsControl, 1);
+        addControl(tr("Words"), wordControl, 2);
+        addControl(tr("Font size"), fontControl, 3);
+        addControl(tr("Tile sizing"), sizeControl, 4);
+        addControl(tr("Width"), widthControl, 5);
+        addControl(tr("Height"), heightControl, 6);
+        const auto apply = [this] {
+            Board next = board;
+            next.rows = rowsControl->value();
+            next.columns = columnsControl->value();
+            next.fontSize = fontControl->value();
+            next.labelPosition = static_cast<LabelPosition>(wordControl->currentIndex());
+            next.fixedTileSize = sizeControl->currentIndex() == 1;
+            next.tileWidth = widthControl->value();
+            next.tileHeight = heightControl->value();
+            if (!save(next))
+                syncLayoutControls();
+        };
+        for (auto *spin : {rowsControl, columnsControl, fontControl, widthControl, heightControl})
+            connect(spin, &QSpinBox::valueChanged, this, apply);
+        connect(wordControl, &QComboBox::currentIndexChanged, this, apply);
+        connect(sizeControl, &QComboBox::currentIndexChanged, this, apply);
+        layoutPanel->hide();
+        return layoutPanel;
+    }
+
+    void syncLayoutControls()
+    {
+        const QSignalBlocker rows(rowsControl), columns(columnsControl), font(fontControl),
+            words(wordControl), sizing(sizeControl), width(widthControl), height(heightControl);
+        rowsControl->setValue(board.rows);
+        columnsControl->setValue(board.columns);
+        fontControl->setValue(board.fontSize);
+        wordControl->setCurrentIndex(static_cast<int>(board.labelPosition));
+        sizeControl->setCurrentIndex(board.fixedTileSize ? 1 : 0);
+        widthControl->setValue(board.tileWidth);
+        heightControl->setValue(board.tileHeight);
+        widthControl->setEnabled(board.fixedTileSize);
+        heightControl->setEnabled(board.fixedTileSize);
+    }
+
+    void loadMedia(const QString &directory)
+    {
+        media->clear();
+        for (const auto &file : QDir(directory).entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase)) {
+            if (!isSound(file) && !isPicture(file))
+                continue;
+            auto *item = new QListWidgetItem(file.fileName(), media);
+            item->setData(Qt::UserRole, file.absoluteFilePath());
+            if (isPicture(file))
+                item->setIcon(QIcon(file.absoluteFilePath()));
+        }
+    }
+
+    static void appendFolder(Board &next, const QString &path, const QString &pictures = {})
     {
         const QDir folder(path);
-        const QDir images(folder.filePath("IMAGES"));
-        for (const auto &file : folder.entryInfoList({"*.wav", "*.mp3"}, QDir::Files, QDir::Name | QDir::IgnoreCase)) {
+        QHash<QString, QString> images;
+        const QStringList pictureDirs = pictures.isEmpty()
+            ? QStringList{path, folder.filePath("IMAGES")} : QStringList{pictures};
+        for (const auto &pictureDir : pictureDirs) {
+            for (const auto &file : QDir(pictureDir).entryInfoList(QDir::Files, QDir::Name)) {
+                if (isPicture(file))
+                    images.insert(file.completeBaseName().toCaseFolded(), file.absoluteFilePath());
+            }
+        }
+        for (const auto &file : folder.entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase)) {
+            if (!isSound(file))
+                continue;
             const auto sound = file.absoluteFilePath();
             if (std::any_of(next.tiles.cbegin(), next.tiles.cend(), [&](const Tile &tile) { return tile.sound == sound; }))
                 continue;
-            const auto image = images.absoluteFilePath(file.completeBaseName() + ".png");
-            next.tiles.append({file.completeBaseName(), sound, QFile::exists(image) ? image : QString{}});
+            next.tiles.append({file.completeBaseName(), sound, images.value(file.completeBaseName().toCaseFolded())});
         }
+    }
+
+    void importFolder(const QString &folder, const QString &pictures = {})
+    {
+        Board next = board;
+        appendFolder(next, folder, pictures);
+        if (next.tiles.size() == board.tiles.size())
+            statusBar()->showMessage(tr("No new WAV or MP3 files in this folder."), 5000);
+        else
+            save(next);
+        loadMedia(folder);
+    }
+
+    void handleDrop(const QMimeData *mime, qsizetype target)
+    {
+        Board next = board;
+        if (mime->hasFormat(tileMime)) {
+            bool ok = false;
+            const auto source = mime->data(tileMime).toLongLong(&ok);
+            if (ok && source >= 0 && source < next.tiles.size() && source != target) {
+                if (target >= next.tiles.size())
+                    next.tiles.resize(target + 1);
+                next.tiles.swapItemsAt(source, target);
+                trimBoard(next);
+                save(next);
+            }
+            return;
+        }
+        QList<QFileInfo> files;
+        for (const auto &url : mime->urls()) {
+            if (url.isLocalFile())
+                files.append(QFileInfo(url.toLocalFile()));
+        }
+        if (files.size() == 1 && files.first().isDir()) {
+            importFolder(files.first().absoluteFilePath());
+            return;
+        }
+        QHash<QString, Tile> pairs;
+        QStringList order;
+        for (const auto &file : files) {
+            if (!file.isFile() || (!isSound(file) && !isPicture(file)))
+                continue;
+            const auto name = file.completeBaseName().toCaseFolded();
+            if (!pairs.contains(name)) {
+                order.append(name);
+                pairs[name].label = file.completeBaseName();
+            }
+            if (isSound(file))
+                pairs[name].sound = file.absoluteFilePath();
+            else
+                pairs[name].image = file.absoluteFilePath();
+        }
+        if (order.size() == 1 && target < next.tiles.size() && !next.tiles[target].label.isEmpty()) {
+            auto &tile = next.tiles[target];
+            const auto incoming = pairs.value(order.first());
+            if (!incoming.sound.isEmpty())
+                tile.sound = incoming.sound;
+            if (!incoming.image.isEmpty())
+                tile.image = incoming.image;
+        } else if (!order.isEmpty()) {
+            auto index = target;
+            for (const auto &name : order) {
+                while (index < next.tiles.size() && !next.tiles[index].label.isEmpty())
+                    ++index;
+                if (index >= next.tiles.size())
+                    next.tiles.resize(index + 1);
+                next.tiles[index++] = pairs.value(name);
+            }
+        } else {
+            statusBar()->showMessage(tr("Drop WAV, MP3, PNG, JPEG or WebP files."), 5000);
+            return;
+        }
+        save(next);
+    }
+
+    static void trimBoard(Board &next)
+    {
+        while (!next.tiles.isEmpty() && next.tiles.last().label.isEmpty())
+            next.tiles.removeLast();
     }
 
     void render()
     {
+        syncLayoutControls();
         active.clear();
         lastPress.clear();
+        page = qBound<qsizetype>(0, page, pageCount() - 1);
+        pageLabel->setText(tr("%1 of %2").arg(page + 1).arg(pageCount()));
+        previousPage->setEnabled(page > 0);
+        nextPage->setEnabled(page + 1 < pageCount());
         auto *surface = new QWidget;
         surface->setObjectName("boardSurface");
-        surface->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(surface, &QWidget::customContextMenuRequested, this, [this, surface](const QPoint &point) {
-            boardMenu->popup(surface->mapToGlobal(point));
-        });
+        surface->installEventFilter(tilesArea);
         auto *grid = new QGridLayout(surface);
         grid->setContentsMargins(0, 8, 0, 0);
         grid->setSpacing(12);
-        if (board.tiles.isEmpty()) {
-            auto *add = new QPushButton(tr("Add your first sound"));
-            connect(add, &QPushButton::clicked, this, [this] { editTile(-1); });
-            grid->addWidget(add, 0, 0, Qt::AlignCenter);
+        if (board.fixedTileSize)
+            grid->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        for (int row = 0; row < board.rows; ++row) {
+            grid->setRowMinimumHeight(row, board.fixedTileSize ? board.tileHeight : 90);
+            if (!board.fixedTileSize)
+                grid->setRowStretch(row, 1);
         }
-        for (qsizetype i = 0; i < board.tiles.size(); ++i) {
-            const auto tile = board.tiles[i];
-            auto *button = new QPushButton(tile.label);
-            button->setProperty("boardTile", true);
-            button->setMinimumSize(92, 108);
-            button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-            button->setAccessibleName(tile.label);
-            if (!tile.image.isEmpty()) {
-                button->setIcon(QIcon(tile.image));
-                button->setIconSize(QSize(42, 42));
+        for (int column = 0; column < board.columns; ++column) {
+            grid->setColumnMinimumWidth(column, board.fixedTileSize ? board.tileWidth : 92);
+            if (!board.fixedTileSize)
+                grid->setColumnStretch(column, 1);
+        }
+        for (int slot = 0; slot < capacity(); ++slot) {
+            const qsizetype index = page * capacity() + slot;
+            const bool filled = index < board.tiles.size() && !board.tiles[index].label.isEmpty();
+            if (!filled && !editing)
+                continue;
+            const auto tile = filled ? board.tiles[index] : Tile{};
+            QPushButton *button;
+            if (editing) {
+                auto *editable = new EditTile;
+                editable->index = filled ? index : -1;
+                editable->opened = [this, index] { editTile(index); };
+                if (filled)
+                    connect(&editable->clickTimer, &QTimer::timeout, this, [this, editable, tile] { play(tile, editable); });
+                editable->dropped = [this](auto *mime, qsizetype target) { handleDrop(mime, target); };
+                if (!filled)
+                    editable->dropped = [this, index](auto *mime, qsizetype) { handleDrop(mime, index); };
+                editable->setAcceptDrops(true);
+                editable->setContextMenuPolicy(Qt::CustomContextMenu);
+                connect(editable, &QWidget::customContextMenuRequested, this, [this, editable, index, filled](const QPoint &point) {
+                    QMenu menu;
+                    menu.addAction(filled ? tr("Tile controls") : tr("New tile"), editable->opened);
+                    if (filled)
+                        menu.addAction(tr("Remove tile"), this, [this, index] {
+                            Board next = board;
+                            next.tiles[index] = Tile{};
+                            trimBoard(next);
+                            save(next);
+                        });
+                    menu.exec(editable->mapToGlobal(point));
+                });
+                button = editable;
+            } else {
+                button = new QPushButton;
+                connect(button, &QPushButton::clicked, this, [this, button, tile] { play(tile, button); });
             }
-            connect(button, &QPushButton::clicked, this, [this, button, tile] { play(tile, button); });
-            button->setContextMenuPolicy(Qt::CustomContextMenu);
-            connect(button, &QWidget::customContextMenuRequested, this, [this, i, button](const QPoint &point) {
-                QMenu menu;
-                menu.addAction(tr("Tile controls"), this, [this, i] { editTile(i); });
-                menu.addAction(tr("Add sound"), this, [this] { editTile(-1); });
-                auto *settings = menu.addMenu(tr("Board settings"));
-                settings->addActions(boardMenu->actions());
-                menu.exec(button->mapToGlobal(point));
-            });
-            grid->addWidget(button, i / board.columns, i % board.columns);
+            button->installEventFilter(tilesArea);
+            button->setProperty("boardTile", true);
+            button->setProperty("emptyTile", !filled);
+            button->setAccessibleName(filled ? tile.label : tr("Drop files"));
+            if (board.fixedTileSize)
+                button->setFixedSize(board.tileWidth, board.tileHeight);
+            else
+                button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+            if (filled)
+                setTileContent(button, tile);
+            else
+                button->setText(tr("Drop files"));
+            grid->addWidget(button, slot / board.columns, slot % board.columns);
         }
+        if (!editing && board.tiles.isEmpty())
+            grid->addWidget(new QLabel(tr("Open Edit mode to build your board.")), 0, 0, 1, board.columns, Qt::AlignCenter);
         if (auto *previous = tilesArea->takeWidget()) {
             previous->hide();
             previous->deleteLater();
@@ -231,8 +789,99 @@ private:
         tilesArea->setWidget(surface);
     }
 
+    void setTileContent(QPushButton *button, const Tile &tile)
+    {
+        const auto position = board.labelPosition;
+        const bool vertical = position == LabelPosition::Top || position == LabelPosition::Bottom;
+        auto *layout = new QBoxLayout(vertical ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight, button);
+        layout->setContentsMargins(6, 6, 6, 6);
+        layout->setSpacing(5);
+        layout->setAlignment(Qt::AlignCenter);
+        const auto makeLabel = [button] {
+            auto *label = new QLabel(button);
+            label->setTextFormat(Qt::PlainText);
+            label->setAttribute(Qt::WA_TransparentForMouseEvents);
+            label->setAlignment(Qt::AlignCenter);
+            return label;
+        };
+        auto *word = makeLabel();
+        QFont font = word->font();
+        font.setPointSize(board.fontSize);
+        font.setBold(true);
+        word->setFont(font);
+        word->setText(tile.label);
+        word->setWordWrap(true);
+        auto *picture = makeLabel();
+        const int iconSize = board.fixedTileSize
+            ? qMin(56, qMin(board.tileWidth, board.tileHeight) / 2) : 42;
+        const auto icon = QIcon(tile.image).pixmap(iconSize, iconSize);
+        if (!icon.isNull())
+            picture->setPixmap(icon);
+        else if (position == LabelPosition::Hidden)
+            picture->setText(tile.sound.isEmpty() ? QStringLiteral("●") : QStringLiteral("♪"));
+        else
+            picture->hide();
+        if (position == LabelPosition::Left || position == LabelPosition::Top)
+            layout->addWidget(word, 1);
+        layout->addWidget(picture);
+        if (position == LabelPosition::Right || position == LabelPosition::Bottom)
+            layout->addWidget(word, 1);
+        if (position == LabelPosition::Hidden)
+            word->hide();
+    }
+
+    void exportBoard()
+    {
+        QDialog options(this);
+        options.setWindowTitle(tr("Export board package"));
+        QVBoxLayout fields(&options);
+        QCheckBox pictures(tr("Include pictures"));
+        QCheckBox sounds(tr("Include sounds"));
+        pictures.setChecked(true);
+        sounds.setChecked(true);
+        fields.addWidget(&pictures);
+        fields.addWidget(&sounds);
+        QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+        fields.addWidget(&buttons);
+        connect(&buttons, &QDialogButtonBox::accepted, &options, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &options, &QDialog::reject);
+        if (options.exec() != QDialog::Accepted)
+            return;
+        auto file = QFileDialog::getSaveFileName(this, tr("Save board package"), {}, tr("aVoice package (*.avoice)"));
+        if (file.isEmpty())
+            return;
+        if (!file.endsWith(".avoice", Qt::CaseInsensitive))
+            file += ".avoice";
+        QString error;
+        if (!exportPackage(file, board, pictures.isChecked(), sounds.isChecked(), error))
+            QMessageBox::warning(this, tr("Could not export board"), error);
+    }
+
+    void openPackage()
+    {
+        const auto file = QFileDialog::getOpenFileName(this, tr("Open board package"), {}, tr("aVoice package (*.avoice)"));
+        if (file.isEmpty())
+            return;
+        if (QMessageBox::question(this, tr("Open board package"),
+                                  tr("Replace the current board? Its existing configuration will be backed up."))
+            != QMessageBox::Yes)
+            return;
+        QDir().mkpath(mediaRoot);
+        QTemporaryDir mediaDirectory(QDir(mediaRoot).filePath("package-XXXXXX"));
+        Board next;
+        QString error;
+        if (!mediaDirectory.isValid() || !importPackage(file, mediaDirectory.path(), next, error)) {
+            QMessageBox::warning(this, tr("Could not import board"), error.isEmpty() ? mediaDirectory.errorString() : error);
+            return;
+        }
+        if (save(next))
+            mediaDirectory.setAutoRemove(false);
+    }
+
     void play(const Tile &tile, QPushButton *button = nullptr)
     {
+        if (tile.sound.isEmpty())
+            return;
         const auto now = clock.elapsed();
         const auto last = lastPress.value(button, -1);
         if (button && !canPlay(tile, active.value(button) > 0, last < 0 ? -1 : now - last))
@@ -282,9 +931,9 @@ private:
 
     void editTile(qsizetype index)
     {
-        const Tile original = index < 0 ? Tile{} : board.tiles[index];
+        const Tile original = board.tiles.value(index);
         QDialog dialog(this);
-        dialog.setWindowTitle(index < 0 ? tr("Add sound") : tr("Tile controls"));
+        dialog.setWindowTitle(original.label.isEmpty() ? tr("New tile") : tr("Tile controls"));
         auto *form = new QFormLayout(&dialog);
         auto *label = new QLineEdit(original.label);
         auto *sound = new QLineEdit(original.sound);
@@ -297,10 +946,12 @@ private:
             layout->addWidget(field);
             layout->addWidget(browse);
             connect(browse, &QPushButton::clicked, &dialog, [&, field, filter, isSound] {
-                const auto url = QFileDialog::getOpenFileUrl(&dialog, tr("Choose file"), {}, filter);
+                auto &location = isSound ? soundLocation : pictureLocation;
+                const auto url = QFileDialog::getOpenFileUrl(&dialog, tr("Choose file"), location, filter);
                 if (!url.isEmpty()) {
+                    location = url.adjusted(QUrl::RemoveFilename);
                     field->setText(url.isLocalFile() ? url.toLocalFile() : url.toString());
-                    if (isSound && label->text().trimmed().isEmpty())
+                    if (label->text().trimmed().isEmpty())
                         label->setText(QFileInfo(url.fileName()).completeBaseName());
                 }
             });
@@ -338,15 +989,14 @@ private:
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
             const auto tile = edited();
-            if (tile.label.isEmpty() || tile.sound.isEmpty()) {
-                QMessageBox::information(&dialog, tr("Tile needs a name and sound"), tr("Enter a name and choose a sound file."));
+            if (tile.label.isEmpty()) {
+                QMessageBox::information(&dialog, tr("Tile needs a name"), tr("Enter a name for this tile."));
                 return;
             }
             Board next = board;
-            if (index < 0)
-                next.tiles.append(tile);
-            else
-                next.tiles[index] = tile;
+            if (index >= next.tiles.size())
+                next.tiles.resize(index + 1);
+            next.tiles[index] = tile;
             if (save(next))
                 dialog.accept();
         });
