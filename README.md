@@ -24,3 +24,9 @@ Run the desktop board tests with:
 ```sh
 (cd build && ctest --output-on-failure)
 ```
+
+## License
+
+The A Voice source code is licensed under the GNU Lesser General Public License,
+version 2.1 or, at your option, any later version (`LGPL-2.1-or-later`).
+See [LICENSE](LICENSE) for the full text of version 2.1.
