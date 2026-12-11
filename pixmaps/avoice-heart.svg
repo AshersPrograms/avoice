@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100">
+  <title>A Voice — The Heart Speaks</title>
+  <rect width="100" height="100" fill="white"/>
+  <path d="M13 40 Q13 14 43 14 H57 Q87 14 87 40 V52 Q87 76 57 76 H43 L24 89 L27 72 Q13 65 13 52 Z" fill="black"/>
+  <path d="M50 65 C43 59 28 48 28 36 C28 23 44 22 50 34 C56 22 72 23 72 36 C72 48 57 59 50 65 Z" fill="white"/>
+</svg>

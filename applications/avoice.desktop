@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=A Voice
+Comment=A Voice for you
+Exec=avoice
+Icon=avoice
+Path=
+Terminal=false
+StartupNotify=false
+Categories=Multimedia;Accessories;Asher;
+Keywords=sound;board;asher;
