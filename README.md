@@ -1,0 +1,26 @@
+# A Voice
+
+A Voice is a picture-to-sound communication board designed for autistic people. Select a picture tile to play its assigned sound, such as a recorded word or phrase.
+
+## Use the board
+
+- Try the sample tiles on first launch.
+- Open **Edit mode** to add tiles with your own pictures, sounds, and labels, or use **Import a directory** to bring in WAV and MP3 files.
+- Use **Layout and appearance** to adjust the grid, tile sizes, and text placement.
+- Create separate profiles for different boards, or export a board as an `.avoice` package with optional pictures and sounds.
+
+## Build and run
+
+Install a C++17 compiler, CMake 3.16 or newer, and Qt 6.5 or newer with the Widgets and Multimedia development components. From the repository root, run:
+
+```sh
+cmake -S src/avoice -B build
+cmake --build build --parallel
+./build/avoice
+```
+
+Run the desktop board tests with:
+
+```sh
+(cd build && ctest --output-on-failure)
+```
