@@ -10,6 +10,7 @@
 
 namespace {
 const QString demoPrefix = QStringLiteral("demo:");
+const QString starterDirectory = QStringLiteral("/usr/share/ashersprograms/avoice/img");
 
 QString makeTone(const QTemporaryDir &directory, int frequency)
 {
@@ -422,11 +423,13 @@ private:
                 statusBar()->showMessage(tr("Board could not be loaded. Choose Restore a backup from Settings."));
             }
         } else if (id.isEmpty()) {
-            board.tiles = {
-                {tr("Soft chime"), demoPrefix + "440", {}, 65},
-                {tr("High chime"), demoPrefix + "660", {}, 65, Playback::WaitForFinish},
-                {tr("Low chime"), demoPrefix + "330", {}, 65, Playback::Cooldown}
-            };
+            appendFolder(board, starterDirectory);
+            if (board.tiles.isEmpty())
+                board.tiles = {
+                    {tr("Soft chime"), demoPrefix + "440", {}, 65},
+                    {tr("High chime"), demoPrefix + "660", {}, 65, Playback::WaitForFinish},
+                    {tr("Low chime"), demoPrefix + "330", {}, 65, Playback::Cooldown}
+                };
         }
         render();
     }

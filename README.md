@@ -4,7 +4,7 @@ A Voice is a picture-to-sound communication board designed for autistic people. 
 
 ## Use the board
 
-- Try the sample tiles on first launch.
+- On first launch, try the bundled picture and voiceover tiles. If the bundled media directory is missing, the board starts with sample chimes.
 - Open **Edit mode** to add tiles with your own pictures, sounds, and labels, or use **Import a directory** to bring in WAV and MP3 files.
 - Use **Layout and appearance** to adjust the grid, tile sizes, and text placement.
 - Create separate profiles for different boards, or export a board as an `.avoice` package with optional pictures and sounds.
@@ -24,6 +24,14 @@ Run the desktop board tests with:
 ```sh
 (cd build && ctest --output-on-failure)
 ```
+
+## Credits
+
+A Voice and its predecessor projects were created and developed solely by Gregory Wienands (Ashersprograms.com).
+
+- ChatGPT generated the bundled images.
+- Gregory Wienands (Ashersprograms.com) created the bundled sounds.
+- All bundled voiceovers are free and open source.
 
 ## License
 
