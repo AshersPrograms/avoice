@@ -7,8 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia)
 qt_standard_project_setup()
 
-qt_add_executable(asoundboard main.cpp board.cpp)
-target_link_libraries(asoundboard PRIVATE Qt6::Widgets Qt6::Multimedia)
+qt_add_executable(avoice main.cpp board.cpp)
+target_link_libraries(avoice PRIVATE Qt6::Widgets Qt6::Multimedia)
 
 include(CTest)
 if(BUILD_TESTING AND NOT ANDROID)
