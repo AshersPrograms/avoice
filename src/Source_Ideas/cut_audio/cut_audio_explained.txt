@@ -1,0 +1,330 @@
+
+want call a time X and cut the sound from start to X
+and the same with the end cut X to end
+
+
+You can trim a PCM WAV file in Qt 6 by converting your start and end timestamps (in seconds) into byte offsets and updating the RIFF and data chunk sizes in the header.
+Because uncompressed WAV files store audio at a constant byte rate (sampleRate * numChannels * bytesPerSample), slicing out a range of bytes cleanly trims the audio without re-encoding.
+C++ / Qt 6 WAV Trimmer (main.cpp)
+This function takes startSec (cut from 0 to startSec) and endSec (cut from endSec to the end of the file), slices the PCM payload, and updates the two size fields in the WAV header so media players read the new duration accurately.
+
+
+
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDebug>
+#include <QFile>
+#include <QtEndian>
+#include <algorithm>
+#include <cstring>
+
+static bool trimWavFile(const QString &inputPath,
+                        const QString &outputPath,
+                        double startSec,
+                        double endSec)
+{
+    if (startSec < 0.0 || endSec <= startSec) {
+        qWarning() << "Invalid time range:" << startSec << "to" << endSec;
+        return false;
+    }
+
+    QFile inFile(inputPath);
+    if (!inFile.open(QIODevice::ReadOnly)) {
+        qWarning() << "Failed to open input file:" << inFile.errorString();
+        return false;
+    }
+
+    QByteArray data = inFile.readAll();
+    inFile.close();
+
+    // Verify standard RIFF/WAVE PCM header
+    if (data.size() < 44 ||
+        std::strncmp(data.constData(), "RIFF", 4) != 0 ||
+        std::strncmp(data.constData() + 8, "WAVE", 4) != 0 ||
+        std::strncmp(data.constData() + 12, "fmt ", 4) != 0) {
+        qWarning() << "Not a valid WAV file.";
+        return false;
+    }
+
+    quint16 audioFormat = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 20));
+    quint16 numChannels = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 22));
+    quint32 sampleRate = qFromLittleEndian<quint32>(
+        reinterpret_cast<const uchar *>(data.constData() + 24));
+    quint16 blockAlign = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 32));
+
+    if (audioFormat != 1 || blockAlign == 0) {
+        qWarning() << "Only uncompressed PCM WAV is supported.";
+        return false;
+    }
+
+    // Locate the "data" chunk
+    int dataPos = data.indexOf("data", 36);
+    if (dataPos < 0 || dataPos + 8 > data.size()) {
+        qWarning() << "Could not find WAV data chunk.";
+        return false;
+    }
+
+    quint32 pcmBytes = qFromLittleEndian<quint32>(
+        reinterpret_cast<const uchar *>(data.constData() + dataPos + 4));
+    int samplesStart = dataPos + 8;
+    int availableBytes = qMin<int>(pcmBytes, data.size() - samplesStart);
+
+    // Convert seconds to frame-aligned byte offsets
+    // Aligning to blockAlign prevents splitting a multi-channel sample in half
+    int totalFrames = availableBytes / blockAlign;
+    int startFrame = std::clamp(static_cast<int>(startSec * sampleRate), 0, totalFrames);
+    int endFrame = std::clamp(static_cast<int>(endSec * sampleRate), startFrame, totalFrames);
+
+    int startByte = startFrame * blockAlign;
+    int trimmedBytes = (endFrame - startFrame) * blockAlign;
+
+    // Build output: original header + sliced PCM data
+    QByteArray outData;
+    outData.reserve(samplesStart + trimmedBytes);
+    outData.append(data.constData(), samplesStart);
+    outData.append(data.constData() + samplesStart + startByte, trimmedBytes);
+
+    // Update "data" chunk size (at dataPos + 4)
+    qToLittleEndian<quint32>(
+        static_cast<quint32>(trimmedBytes),
+        reinterpret_cast<uchar *>(outData.data() + dataPos + 4));
+
+    // Update top-level "RIFF" chunk size (total file size minus 8 bytes, at offset 4)
+    quint32 riffSize = static_cast<quint32>(outData.size() - 8);
+    qToLittleEndian<quint32>(
+        riffSize,
+        reinterpret_cast<uchar *>(outData.data() + 4));
+
+    QFile outFile(outputPath);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        qWarning() << "Failed to open output file:" << outFile.errorString();
+        return false;
+    }
+
+    outFile.write(outData);
+    outFile.close();
+    return true;
+}
+
+int main(int argc, char *argv[])
+{
+    QCoreApplication app(argc, argv);
+
+    // Cuts 0.0s -> 2.5s and 10.0s -> end (keeps 2.5s to 10.0s)
+    if (trimWavFile("input.wav", "trimmed.wav", 2.5, 10.0)) {
+        qDebug() << "Saved trimmed WAV file.";
+    }
+
+    return 0;
+}
+
+
+Key Details to Keep in Mind
+Frame alignment (blockAlign): Multiplying by blockAlign (which equals numChannels * (bitsPerSample / 8)) ensures your cut never lands in the middle of a stereo frame or a 16-bit/24-bit sample, which would turn the rest of the audio into static.
+Keep the start or keep the end: Pass 0.0 as startSec if you only want to cut off the end, or pass a very large number (like 999999.0) as endSec if you only want to cut off the beginning—std::clamp automatically caps it at the end of the file.
+No extra Qt modules needed: This only uses Qt6::Core (QFile, QByteArray, QtEndian), so you don't even need Qt6::Multimedia unless you also want to play the result in your app.
+If you let me know:
+Whether you need a Qt Widgets / QML UI (e.g., sliders or spinboxes to pick X and play/preview the cut)
+Whether your files might be larger than RAM (requiring streaming chunks instead of readAll())
+I can expand the example to fit your app.
+
+
+
+
+*********************************************
+    first part of conversation.
+*********************************************
+*********************************************
+
+Qt 6 doesn't include a built-in audio sample editor out of the box—high-level classes like QMediaPlayer and QSoundEffect handle playback and effects rather than direct sample manipulation. To actually edit a sound file (like trimming, adjusting gain, or applying filters), you need to [Highlight start]read/decode the audio into raw PCM samples, modify those samples in memory, and write/re-encode them back out[Highlight end]. ￼
+￼
+YouTube
+·Coding with Mat
+ +3
+As multiple users noted on the Qt Forum, editing sound files requires parsing and decoding the audio to access raw samples, applying your edits, and re-encoding before saving. ￼
+￼
+Qt Forum
+Practical Example: Adjusting Gain on a 16-bit PCM WAV File (C++ / Qt 6)
+Uncompressed PCM WAV files are the easiest format to edit directly in C++ because the header sits at the front and the audio samples follow as raw numbers. Here is a minimal example that loads a 16-bit PCM WAV file, scales sample amplitude (gain), and writes a new WAV file.
+
+
+
+CMakeLists.txt
+
+cmake_minimum_required(VERSION 3.16)
+project(WavGainEditor LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Core Multimedia)
+qt_standard_project_setup()
+
+qt_add_executable(wav_gain_editor main.cpp)
+target_link_libraries(wav_gain_editor PRIVATE Qt6::Core Qt6::Multimedia)
+
+
+
+main.cpp
+
+#include <QAudioFormat>
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDebug>
+#include <QFile>
+#include <QtEndian>
+#include <algorithm>
+#include <cstring>
+
+static bool adjustWavGain16Bit(const QString &inputPath,
+                               const QString &outputPath,
+                               double gainFactor)
+{
+    QFile inFile(inputPath);
+    if (!inFile.open(QIODevice::ReadOnly)) {
+        qWarning() << "Failed to open input file:" << inFile.errorString();
+        return false;
+    }
+
+    QByteArray data = inFile.readAll();
+    inFile.close();
+
+    // Basic RIFF/WAVE header check (44-byte standard PCM header)
+    if (data.size() < 44 ||
+        std::strncmp(data.constData(), "RIFF", 4) != 0 ||
+        std::strncmp(data.constData() + 8, "WAVE", 4) != 0 ||
+        std::strncmp(data.constData() + 12, "fmt ", 4) != 0) {
+        qWarning() << "Not a standard PCM WAV file.";
+        return false;
+    }
+
+    quint16 audioFormat = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 20));
+    quint16 numChannels = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 22));
+    quint32 sampleRate = qFromLittleEndian<quint32>(
+        reinterpret_cast<const uchar *>(data.constData() + 24));
+    quint16 bitsPerSample = qFromLittleEndian<quint16>(
+        reinterpret_cast<const uchar *>(data.constData() + 34));
+
+    if (audioFormat != 1 || bitsPerSample != 16) {
+        qWarning() << "Example only supports uncompressed 16-bit PCM WAV. Got format:"
+                   << audioFormat << "bits:" << bitsPerSample;
+        return false;
+    }
+
+    // Locate "data" chunk (usually at offset 36 for standard 44-byte headers)
+    int dataPos = data.indexOf("data", 36);
+    if (dataPos < 0 || dataPos + 8 > data.size()) {
+        qWarning() << "Could not find WAV data chunk.";
+        return false;
+    }
+
+    quint32 pcmBytes = qFromLittleEndian<quint32>(
+        reinterpret_cast<const uchar *>(data.constData() + dataPos + 4));
+    int samplesStart = dataPos + 8;
+    int availableBytes = qMin<int>(pcmBytes, data.size() - samplesStart);
+
+    QAudioFormat fmt;
+    fmt.setSampleRate(static_cast<int>(sampleRate));
+    fmt.setChannelCount(numChannels);
+    fmt.setSampleFormat(QAudioFormat::Int16);
+    qDebug() << "Loaded WAV:" << fmt;
+
+    // Edit 16-bit little-endian samples in place
+    uchar *rawPtr = reinterpret_cast<uchar *>(data.data() + samplesStart);
+    int sampleCount = availableBytes / 2;
+
+    for (int i = 0; i < sampleCount; ++i) {
+        qint16 sample = qFromLittleEndian<qint16>(rawPtr + i * 2);
+        double scaled = static_cast<double>(sample) * gainFactor;
+        qint16 clamped = static_cast<qint16>(
+            std::clamp(scaled, -32768.0, 32767.0));
+        qToLittleEndian<qint16>(clamped, rawPtr + i * 2);
+    }
+
+    QFile outFile(outputPath);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        qWarning() << "Failed to open output file:" << outFile.errorString();
+        return false;
+    }
+
+    outFile.write(data);
+    outFile.close();
+    return true;
+}
+
+int main(int argc, char *argv[])
+{
+    QCoreApplication app(argc, argv);
+
+    // 0.5 = roughly -6 dB quieter, 1.5 = louder (clamped to avoid clipping)
+    if (adjustWavGain16Bit("input.wav", "output_edited.wav", 0.5)) {
+        qDebug() << "Saved edited audio to output_edited.wav";
+    }
+
+    return 0;
+}
+
+
+
+When You Need More Than Raw PCM
+MP3, AAC, OGG, or FLAC: Qt doesn't ship a general-purpose sample-level decoder/encoder for compressed formats. Pair Qt with a dedicated audio library like libsndfile (WAV/FLAC/OGG), miniaudio, or FFmpeg to decode into floats/PCM, edit, and re-encode.
+Playback, recording, and waveforms: Check the Qt Audio Source Example for live audio input and waveform UI patterns, or see the Qt 6 Multimedia Tutorial for playback basics. ￼
+￼
+Qt Documentation
+ +1
+This walkthrough shows how to load audio data and work with buffers and QAudioFormat in C++ and Qt6:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#EOF
