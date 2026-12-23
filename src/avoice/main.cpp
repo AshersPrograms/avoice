@@ -3,6 +3,7 @@
 #include <QtWidgets>
 #include <QAudioOutput>
 #include <QMediaPlayer>
+#include <QPasswordDigestor>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <algorithm>
@@ -11,6 +12,8 @@
 namespace {
 const QString demoPrefix = QStringLiteral("demo:");
 const QString starterDirectory = QStringLiteral("/usr/share/ashersprograms/avoice/img");
+const QString parentPasswordKey = QStringLiteral("editPassword"); // Preserve existing parent passwords.
+const QString teacherPasswordKey = QStringLiteral("teacherEditPassword");
 
 QString makeTone(const QTemporaryDir &directory, int frequency)
 {
@@ -61,15 +64,53 @@ protected:
     }
 };
 
+class TilePicture : public QWidget {
+public:
+    TilePicture(const QPixmap &image, bool fill, QWidget *parent)
+        : QWidget(parent), image(image), fill(fill)
+    {
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QSizeF scaled = image.size();
+        scaled.scale(size(), fill ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio);
+        QRectF target(QPointF{}, scaled);
+        target.moveCenter(QRectF(rect()).center());
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (fill) {
+            painter.setRenderHint(QPainter::Antialiasing);
+            QPainterPath clip;
+            clip.addRoundedRect(QRectF(rect()), 10, 10);
+            painter.setClipPath(clip);
+        }
+        painter.drawPixmap(target, image, QRectF(image.rect()));
+    }
+
+private:
+    QPixmap image;
+    bool fill;
+};
+
 class BoardScrollArea : public QScrollArea {
 public:
+    BoardScrollArea()
+    {
+        viewport()->installEventFilter(this);
+    }
+
+    std::function<void(int)> pageSwiped;
+
     void setPanning(bool enabled)
     {
+        cancelGesture();
         panning = enabled;
-        if (enabled)
-            QScroller::grabGesture(viewport(), QScroller::TouchGesture);
-        else
-            QScroller::ungrabGesture(viewport());
+        viewport()->setAttribute(Qt::WA_AcceptTouchEvents, enabled);
     }
 
 protected:
@@ -77,38 +118,128 @@ protected:
     {
         if (!panning)
             return QScrollArea::eventFilter(object, event);
-        if (event->type() == QEvent::MouseButtonPress) {
-            const auto *mouse = static_cast<QMouseEvent *>(event);
-            if (mouse->button() == Qt::LeftButton) {
-                origin = mouse->globalPosition().toPoint();
-                scrollOrigin = {horizontalScrollBar()->value(), verticalScrollBar()->value()};
-                dragging = false;
+        if (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate
+            || event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel) {
+            auto *touch = static_cast<QTouchEvent *>(event);
+            if (event->type() == QEvent::TouchCancel || touch->points().size() != 1) {
+                cancelGesture();
+            } else {
+                const auto position = touch->points().first().globalPosition().toPoint();
+                if (event->type() == QEvent::TouchBegin)
+                    beginGesture(position, qobject_cast<QPushButton *>(object), true, touch->timestamp());
+                else if (event->type() == QEvent::TouchUpdate)
+                    updateGesture(position, touch->timestamp());
+                else
+                    finishGesture(position, touch->timestamp());
             }
+            event->accept();
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton)
+                beginGesture(mouse->globalPosition().toPoint(), qobject_cast<QPushButton *>(object), false, mouse->timestamp());
         } else if (event->type() == QEvent::MouseMove) {
             const auto *mouse = static_cast<QMouseEvent *>(event);
-            const QPoint delta = mouse->globalPosition().toPoint() - origin;
-            if ((mouse->buttons() & Qt::LeftButton)
-                && (horizontalScrollBar()->maximum() || verticalScrollBar()->maximum())
-                && (dragging || delta.manhattanLength() >= QApplication::startDragDistance())) {
-                dragging = true;
-                if (auto *button = qobject_cast<QPushButton *>(object))
-                    button->setDown(false);
-                horizontalScrollBar()->setValue(scrollOrigin.x() - delta.x());
-                verticalScrollBar()->setValue(scrollOrigin.y() - delta.y());
-                return true;
-            }
-        } else if (event->type() == QEvent::MouseButtonRelease && dragging) {
-            dragging = false;
-            return true;
+            if (mouse->buttons() & Qt::LeftButton)
+                return updateGesture(mouse->globalPosition().toPoint(), mouse->timestamp());
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton)
+                return finishGesture(mouse->globalPosition().toPoint(), mouse->timestamp());
         }
         return QScrollArea::eventFilter(object, event);
     }
 
 private:
+    enum class Gesture { Idle, Pending, Pan, Swipe };
+
+    void cancelGesture()
+    {
+        if (pressedButton)
+            pressedButton->setDown(false);
+        pressedButton.clear();
+        gesture = Gesture::Idle;
+        QScroller::scroller(viewport())->stop();
+    }
+
+    void beginGesture(const QPoint &position, QPushButton *button, bool touch, qint64 timestamp)
+    {
+        cancelGesture();
+        origin = position;
+        scrollOrigin = {horizontalScrollBar()->value(), verticalScrollBar()->value()};
+        pressedButton = button;
+        touchGesture = touch;
+        pressTime = timestamp;
+        gesture = Gesture::Pending;
+        if (touch && pressedButton)
+            pressedButton->setDown(true);
+    }
+
+    bool updateGesture(const QPoint &position, qint64 timestamp)
+    {
+        if (gesture == Gesture::Idle)
+            return false;
+        const QPoint delta = position - origin;
+        if (gesture == Gesture::Pending) {
+            if (delta.manhattanLength() < QApplication::startDragDistance())
+                return false;
+            if (pressedButton)
+                pressedButton->setDown(false);
+            const auto *horizontal = horizontalScrollBar();
+            const bool horizontalSwipe = qAbs(delta.x()) > qAbs(delta.y());
+            const bool atEdge = delta.x() < 0 ? scrollOrigin.x() == horizontal->maximum()
+                                            : scrollOrigin.x() == horizontal->minimum();
+            gesture = horizontalSwipe && atEdge ? Gesture::Swipe : Gesture::Pan;
+            if (gesture == Gesture::Pan && touchGesture)
+                QScroller::scroller(viewport())->handleInput(QScroller::InputPress,
+                    viewport()->mapFromGlobal(origin), pressTime);
+        }
+        if (gesture == Gesture::Pan) {
+            if (touchGesture) {
+                QScroller::scroller(viewport())->handleInput(QScroller::InputMove,
+                    viewport()->mapFromGlobal(position), timestamp);
+            } else {
+                horizontalScrollBar()->setValue(scrollOrigin.x() - delta.x());
+                verticalScrollBar()->setValue(scrollOrigin.y() - delta.y());
+            }
+        }
+        return true;
+    }
+
+    bool finishGesture(const QPoint &position, qint64 timestamp)
+    {
+        if (gesture == Gesture::Idle)
+            return false;
+        updateGesture(position, timestamp);
+        const auto completed = gesture;
+        const bool touch = touchGesture;
+        const auto button = pressedButton;
+        pressedButton.clear();
+        gesture = Gesture::Idle;
+        if (completed == Gesture::Pan && touch)
+            QScroller::scroller(viewport())->handleInput(QScroller::InputRelease,
+                viewport()->mapFromGlobal(position), timestamp);
+        if (completed == Gesture::Swipe) {
+            const QPoint delta = position - origin;
+            const int threshold = qMax(48, QApplication::startDragDistance() * 3);
+            if (qAbs(delta.x()) >= threshold && qAbs(delta.x()) > qAbs(delta.y()) && pageSwiped)
+                pageSwiped(delta.x() < 0 ? 1 : -1);
+        } else if (completed == Gesture::Pending && touch && button) {
+            button->setDown(false);
+            if (button->rect().contains(button->mapFromGlobal(position)))
+                button->click();
+        }
+        return touch || completed != Gesture::Pending;
+    }
+
     QPoint origin;
     QPoint scrollOrigin;
+    QPointer<QPushButton> pressedButton;
+    qint64 pressTime = 0;
     bool panning = false;
-    bool dragging = false;
+    bool touchGesture = false;
+    Gesture gesture = Gesture::Idle;
 };
 
 class EditTile : public QPushButton {
@@ -216,7 +347,7 @@ public:
         auto *layout = new QVBoxLayout(body);
         layout->setContentsMargins(20, 14, 20, 18);
         auto *header = new QHBoxLayout;
-        title = new QLabel(tr("Soundboard"));
+        title = new QLabel;
         QFont titleFont = title->font();
         titleFont.setPointSize(24);
         titleFont.setBold(true);
@@ -229,10 +360,10 @@ public:
         settings->setToolButtonStyle(Qt::ToolButtonTextOnly);
         settings->setPopupMode(QToolButton::InstantPopup);
         settings->setMenu(boardMenu);
+        settings->hide();
         auto *edit = new QPushButton(tr("Edit mode"));
         edit->setCheckable(true);
         edit->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
-        header->addWidget(edit);
         header->addWidget(settings);
         layout->addLayout(header);
 
@@ -267,6 +398,7 @@ public:
         pages->addWidget(pageLabel);
         pages->addWidget(nextPage);
         pages->addStretch();
+        pages->addWidget(edit);
         layout->addLayout(pages);
         connect(previousPage, &QPushButton::clicked, this, [this] {
             if (page > 0) { --page; render(); }
@@ -274,16 +406,27 @@ public:
         connect(nextPage, &QPushButton::clicked, this, [this] {
             if (page + 1 < pageCount()) { ++page; render(); }
         });
+        tilesArea->pageSwiped = [this](int direction) {
+            (direction < 0 ? previousPage : nextPage)->click();
+        };
         connect(browse, &QPushButton::clicked, this, [this] {
             const auto folder = QFileDialog::getExistingDirectory(this, tr("Browse media"), soundLocation.toLocalFile());
             if (!folder.isEmpty())
                 loadMedia(folder);
         });
-        connect(edit, &QPushButton::toggled, this, [this, library, edit](bool enabled) {
+        connect(edit, &QPushButton::toggled, this, [this, library, edit, settings](bool enabled) {
+            if (enabled && !unlockEditMode()) {
+                const QSignalBlocker blocker(edit);
+                edit->setChecked(false);
+                return;
+            }
             editing = enabled;
+            for (auto *action : boardMenu->actions())
+                action->setEnabled(enabled);
             tilesArea->setPanning(!enabled);
             layoutPanel->setVisible(enabled);
             library->setVisible(enabled);
+            settings->setVisible(enabled);
             edit->setText(enabled ? tr("Done editing") : tr("Edit mode"));
             if (enabled)
                 statusBar()->showMessage(tr("Drag files onto a tile or double-click a tile to edit."));
@@ -329,6 +472,23 @@ public:
         addAction(tr("Export board package…"), {}, [this] { exportBoard(); });
         addAction(tr("Open board package…"), {}, [this] { openPackage(); });
         addAction(tr("Restore a backup"), QKeySequence(Qt::CTRL | Qt::Key_R), [this] { restore(); });
+        addAction(tr("Change Parent Edit Password…"), {}, [this] {
+            const auto heading = tr("Change Parent Edit Password");
+            if (verifyEditPassword({preferences.value(parentPasswordKey).toByteArray()}, heading,
+                                   tr("Please Enter your Current Password")))
+                setEditPassword(parentPasswordKey, heading, true);
+        });
+        auto *teacherPassword = addAction(preferences.contains(teacherPasswordKey)
+            ? tr("Change Teacher Edit Password…") : tr("Set Up Teacher Edit Password…"), {}, [this] {
+            const bool changing = preferences.contains(teacherPasswordKey);
+            const auto heading = changing ? tr("Change Teacher Edit Password") : tr("Set Up Teacher Edit Password");
+            if (changing && !verifyEditPassword({preferences.value(teacherPasswordKey).toByteArray()}, heading,
+                                                tr("Please Enter your Current Password")))
+                return;
+            if (setEditPassword(teacherPasswordKey, heading, changing))
+                teacherPasswordAction->setText(tr("Change Teacher Edit Password…"));
+        });
+        teacherPasswordAction = teacherPassword;
 
         const auto lastProfile = preferences.value("activeProfile").toString();
         activateProfile(profileIds().contains(lastProfile) ? lastProfile : QString{});
@@ -376,14 +536,157 @@ private:
     QComboBox *wordControl = nullptr;
     QComboBox *sizeControl = nullptr;
     QMenu *boardMenu = nullptr;
+    QAction *teacherPasswordAction = nullptr;
     bool damagedConfig = false;
 
-    void addAction(const QString &label, const QKeySequence &shortcut, std::function<void()> action)
+    QString requestEditPassword(const QString &heading, const QString &prompt)
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(heading);
+        QVBoxLayout layout(&dialog);
+        auto *banner = new QLabel(heading);
+        QFont bannerFont = banner->font();
+        bannerFont.setPointSize(15);
+        bannerFont.setBold(true);
+        banner->setFont(bannerFont);
+        banner->setAlignment(Qt::AlignCenter);
+        layout.addWidget(banner);
+        auto *message = new QLabel(prompt);
+        message->setWordWrap(true);
+        layout.addWidget(message);
+
+        QLineEdit input;
+        input.setAccessibleName(tr("Numeric password"));
+        input.setEchoMode(QLineEdit::Password);
+        input.setAlignment(Qt::AlignCenter);
+        input.setMaxLength(16);
+        input.setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{0,16}"), &input));
+        input.setInputMethodHints(Qt::ImhDigitsOnly | Qt::ImhHiddenText);
+        layout.addWidget(&input);
+
+        auto *keypad = new QGridLayout;
+        for (int digit = 1; digit <= 9; ++digit) {
+            auto *key = new QPushButton(QString::number(digit));
+            key->setMinimumSize(72, 56);
+            key->setAutoDefault(false);
+            keypad->addWidget(key, (digit - 1) / 3, (digit - 1) % 3);
+            connect(key, &QPushButton::clicked, &input, [&input, digit] {
+                input.insert(QString::number(digit));
+            });
+        }
+        auto *clear = new QPushButton(tr("Clear"));
+        auto *zero = new QPushButton(QStringLiteral("0"));
+        auto *backspace = new QPushButton(tr("Delete"));
+        for (auto *key : {clear, zero, backspace}) {
+            key->setMinimumSize(72, 56);
+            key->setAutoDefault(false);
+        }
+        keypad->addWidget(clear, 3, 0);
+        keypad->addWidget(zero, 3, 1);
+        keypad->addWidget(backspace, 3, 2);
+        connect(clear, &QPushButton::clicked, &input, &QLineEdit::clear);
+        connect(zero, &QPushButton::clicked, &input, [&input] { input.insert(QStringLiteral("0")); });
+        connect(backspace, &QPushButton::clicked, &input, &QLineEdit::backspace);
+        layout.addLayout(keypad);
+
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto *accept = buttons.button(QDialogButtonBox::Ok);
+        buttons.button(QDialogButtonBox::Cancel)->setAutoDefault(false);
+        accept->setEnabled(false);
+        accept->setDefault(true);
+        connect(&input, &QLineEdit::textChanged, accept, [accept](const QString &value) {
+            accept->setEnabled(value.size() >= 4);
+            accept->setDefault(true);
+        });
+        connect(&input, &QLineEdit::returnPressed, accept, &QPushButton::click);
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout.addWidget(&buttons);
+        input.setFocus();
+        return dialog.exec() == QDialog::Accepted ? input.text() : QString{};
+    }
+
+    QByteArray editPasswordHash(const QString &password, const QByteArray &salt) const
+    {
+        return QPasswordDigestor::deriveKeyPbkdf2(QCryptographicHash::Sha256, password.toUtf8(), salt, 100000, 32);
+    }
+
+    bool matchesEditPassword(const QString &password, const QByteArray &stored) const
+    {
+        return stored.size() == 48 && editPasswordHash(password, stored.left(16)) == stored.mid(16);
+    }
+
+    bool setEditPassword(const QString &key, const QString &heading, bool changing)
+    {
+        const auto passwordPrompt = changing
+            ? tr("Please Enter your New Password\n(4–16 digits)")
+            : tr("Create a numeric edit password (4–16 digits).");
+        const auto otherPassword = preferences.value(key == parentPasswordKey ? teacherPasswordKey : parentPasswordKey).toByteArray();
+        auto prompt = passwordPrompt;
+        QString password;
+        for (;;) {
+            password = requestEditPassword(heading, prompt);
+            if (password.isEmpty())
+                return false;
+            if (!matchesEditPassword(password, otherPassword))
+                break;
+            prompt = tr("Choose a different password for this account.\n%1").arg(passwordPrompt);
+        }
+        const auto confirmationPrompt = changing ? tr("Please Reenter your New Password")
+                                                 : tr("Confirm your edit password.");
+        prompt = confirmationPrompt;
+        for (;;) {
+            const auto confirmation = requestEditPassword(heading, prompt);
+            if (confirmation.isEmpty())
+                return false;
+            if (confirmation == password)
+                break;
+            prompt = tr("Passwords do not match.\n%1").arg(confirmationPrompt);
+        }
+        const auto salt = QUuid::createUuid().toRfc4122();
+        const auto hash = editPasswordHash(password, salt);
+        if (hash.isEmpty())
+            return false;
+        preferences.setValue(key, salt + hash);
+        preferences.sync();
+        if (preferences.status() == QSettings::NoError)
+            return true;
+        QMessageBox::warning(this, heading, tr("The edit password could not be saved."));
+        return false;
+    }
+
+    bool verifyEditPassword(const QList<QByteArray> &storedPasswords, const QString &heading, const QString &initialPrompt)
+    {
+        auto prompt = initialPrompt;
+        for (;;) {
+            const auto password = requestEditPassword(heading, prompt);
+            if (password.isEmpty())
+                return false;
+            if (std::any_of(storedPasswords.cbegin(), storedPasswords.cend(), [&](const QByteArray &stored) {
+                return matchesEditPassword(password, stored);
+            }))
+                return true;
+            prompt = tr("Incorrect password. Try again.\n%1").arg(initialPrompt);
+        }
+    }
+
+    bool unlockEditMode()
+    {
+        if (!preferences.contains(parentPasswordKey) && !preferences.contains(teacherPasswordKey))
+            return setEditPassword(parentPasswordKey, tr("Set Up Parent Edit Password"), false);
+        return verifyEditPassword({preferences.value(parentPasswordKey).toByteArray(),
+                                   preferences.value(teacherPasswordKey).toByteArray()},
+                                  tr("Edit password"), tr("Enter your Parent or Teacher edit password."));
+    }
+
+    QAction *addAction(const QString &label, const QKeySequence &shortcut, std::function<void()> action)
     {
         auto *item = boardMenu->addAction(label);
         item->setShortcut(shortcut);
+        item->setEnabled(editing);
         QWidget::addAction(item);
         connect(item, &QAction::triggered, this, std::move(action));
+        return item;
     }
 
     QString profileName(const QString &id) const
@@ -412,7 +715,8 @@ private:
         backups = directory.filePath("backups");
         mediaRoot = directory.filePath("media");
         QDir().mkpath(backups);
-        title->setText(id.isEmpty() ? tr("Soundboard") : profileName(id));
+        title->setText(id.isEmpty() ? QString{} : profileName(id));
+        title->setVisible(!id.isEmpty());
         board = {};
         damagedConfig = false;
         page = 0;
@@ -420,7 +724,7 @@ private:
         if (QFile::exists(config)) {
             if (!readBoard(config, board, error)) {
                 damagedConfig = true;
-                statusBar()->showMessage(tr("Board could not be loaded. Choose Restore a backup from Settings."));
+                statusBar()->showMessage(tr("Board could not be loaded. Open Edit mode and choose Restore a backup from Settings."));
             }
         } else if (id.isEmpty()) {
             appendFolder(board, starterDirectory);
@@ -718,6 +1022,7 @@ private:
         nextPage->setEnabled(page + 1 < pageCount());
         auto *surface = new QWidget;
         surface->setObjectName("boardSurface");
+        surface->setAttribute(Qt::WA_AcceptTouchEvents, !editing);
         surface->installEventFilter(tilesArea);
         auto *grid = new QGridLayout(surface);
         grid->setContentsMargins(0, 8, 0, 0);
@@ -770,6 +1075,7 @@ private:
                 connect(button, &QPushButton::clicked, this, [this, button, tile] { play(tile, button); });
             }
             button->installEventFilter(tilesArea);
+            button->setAttribute(Qt::WA_AcceptTouchEvents, !editing);
             button->setProperty("boardTile", true);
             button->setProperty("emptyTile", !filled);
             button->setAccessibleName(filled ? tile.label : tr("Drop files"));
@@ -795,11 +1101,12 @@ private:
     void setTileContent(QPushButton *button, const Tile &tile)
     {
         const auto position = board.labelPosition;
+        const bool hidden = position == LabelPosition::Hidden;
         const bool vertical = position == LabelPosition::Top || position == LabelPosition::Bottom;
         auto *layout = new QBoxLayout(vertical ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight, button);
-        layout->setContentsMargins(6, 6, 6, 6);
+        const int margin = hidden ? 3 : 6;
+        layout->setContentsMargins(margin, margin, margin, margin);
         layout->setSpacing(5);
-        layout->setAlignment(Qt::AlignCenter);
         const auto makeLabel = [button] {
             auto *label = new QLabel(button);
             label->setTextFormat(Qt::PlainText);
@@ -814,22 +1121,19 @@ private:
         word->setFont(font);
         word->setText(tile.label);
         word->setWordWrap(true);
-        auto *picture = makeLabel();
-        const int iconSize = board.fixedTileSize
-            ? qMin(56, qMin(board.tileWidth, board.tileHeight) / 2) : 42;
-        const auto icon = QIcon(tile.image).pixmap(iconSize, iconSize);
-        if (!icon.isNull())
-            picture->setPixmap(icon);
-        else if (position == LabelPosition::Hidden)
-            picture->setText(tile.sound.isEmpty() ? QStringLiteral("●") : QStringLiteral("♪"));
-        else
-            picture->hide();
         if (position == LabelPosition::Left || position == LabelPosition::Top)
             layout->addWidget(word, 1);
-        layout->addWidget(picture);
+        const QPixmap image(tile.image);
+        if (!image.isNull()) {
+            layout->addWidget(new TilePicture(image, hidden, button), 2);
+        } else if (hidden) {
+            auto *picture = makeLabel();
+            picture->setText(tile.sound.isEmpty() ? QStringLiteral("●") : QStringLiteral("♪"));
+            layout->addWidget(picture, 1);
+        }
         if (position == LabelPosition::Right || position == LabelPosition::Bottom)
             layout->addWidget(word, 1);
-        if (position == LabelPosition::Hidden)
+        if (hidden)
             word->hide();
     }
 

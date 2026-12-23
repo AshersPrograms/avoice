@@ -1,7 +1,7 @@
 # AVoice — TODO
 
 **Project:** AVoice  
-**Last updated:** December 14, 2026
+**Last updated:** December 23, 2026
 
 This document tracks actionable development tasks. See the [roadmap](Development-Roadmap.md) for milestones and [architecture](Architecture.md) for design decisions.
 
@@ -88,6 +88,7 @@ This document tracks actionable development tasks. See the [roadmap](Development
 
 ## P3 — Synchronization and backup research
 
+- [ ] Allow the Teacher edit password to be set up through the teacher's future desktop controller application. Keep the Parent edit password independent.
 - [ ] Evaluate Syncthing with a test dataset, not production user data.
 - [ ] Identify which images, sounds and configuration files should synchronize.
 - [ ] Exclude caches, temporary files and device-specific settings.
