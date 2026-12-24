@@ -10,11 +10,18 @@ struct Tile {
     QString sound;
     QString image;
     int volume = 80;
-    Playback playback = Playback::EveryPress;
+    Playback playback = Playback::WaitForFinish;
     int cooldownMs = 1000;
+    bool folder = false;
+    QList<Tile> children;
 };
 
 enum class LabelPosition { Right, Left, Top, Bottom, Hidden };
+
+struct ScreenFolder {
+    QString label;
+    QList<Tile> tiles;
+};
 
 struct Board {
     QList<Tile> tiles;
@@ -25,6 +32,8 @@ struct Board {
     bool fixedTileSize = false;
     int tileWidth = 170;
     int tileHeight = 120;
+    ScreenFolder upperFolder{QStringLiteral("Top_Folder"), {}};
+    ScreenFolder lowerFolder{QStringLiteral("Bottom_Folder"), {}};
 };
 
 bool canPlay(const Tile &tile, bool busy, qint64 msSinceLastPress);

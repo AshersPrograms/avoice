@@ -7,6 +7,9 @@
 int main()
 {
     Tile tile{QStringLiteral("Hello"), QStringLiteral("/media/a sound.wav"), QString(), 35};
+    if (tile.playback != Playback::WaitForFinish || canPlay(tile, true, 5000) || !canPlay(tile, false, 0))
+        return EXIT_FAILURE;
+    tile.playback = Playback::EveryPress;
     if (!canPlay(tile, true, 0))
         return EXIT_FAILURE;
     tile.playback = Playback::WaitForFinish;
@@ -72,6 +75,56 @@ int main()
         return EXIT_FAILURE;
     if (!writeFixture(package, R"({"format":"avoice-package-1","board":{"version":1,"columns":3,"tiles":[{"label":"Invalid","sound":"../escape.wav","volume":80,"playback":0,"cooldownMs":1000}]},"assets":{}})")
         || importPackage(package, imported.path(), loaded, error))
+        return EXIT_FAILURE;
+
+    Tile emptyFolder{"Empty folder"};
+    emptyFolder.folder = true;
+    Tile nestedFolder{"Fruit"};
+    nestedFolder.folder = true;
+    nestedFolder.children = {tile};
+    Tile folder{"Food"};
+    folder.folder = true;
+    folder.image = tile.image;
+    folder.children = {nestedFolder, emptyFolder};
+    Board grouped{{tile, folder}, 3, 2};
+    grouped.upperFolder.tiles = {folder};
+    grouped.lowerFolder.label = QStringLiteral("Activities");
+    grouped.lowerFolder.tiles = {tile};
+    if (!writeBoard(file, grouped, error) || !readBoard(file, loaded, error)
+        || loaded.tiles.size() != 2 || loaded.tiles.first().folder
+        || !loaded.tiles.last().folder || loaded.tiles.last().children.size() != 2
+        || !loaded.tiles.last().children.last().folder || !loaded.tiles.last().children.last().children.isEmpty()
+        || loaded.tiles.last().children.first().children.first().sound != tile.sound
+        || loaded.upperFolder.label != QStringLiteral("Top_Folder") || loaded.upperFolder.tiles.size() != 1
+        || loaded.upperFolder.tiles.first().children.first().children.first().sound != tile.sound
+        || loaded.lowerFolder.label != QStringLiteral("Activities") || loaded.lowerFolder.tiles.first().image != tile.image)
+        return EXIT_FAILURE;
+    if (!exportPackage(package, grouped, true, true, error)
+        || !importPackage(package, imported.path(), loaded, error))
+        return EXIT_FAILURE;
+    const auto &importedFolder = loaded.tiles.last();
+    const auto &importedTile = importedFolder.children.first().children.first();
+    QFile nestedSound(importedTile.sound);
+    QFile folderImage(importedFolder.image);
+    QFile upperSound(loaded.upperFolder.tiles.first().children.first().children.first().sound);
+    QFile lowerImage(loaded.lowerFolder.tiles.first().image);
+    if (!nestedSound.open(QIODevice::ReadOnly) || nestedSound.readAll() != "test sound"
+        || !folderImage.open(QIODevice::ReadOnly) || folderImage.readAll() != "test image"
+        || !upperSound.open(QIODevice::ReadOnly) || upperSound.readAll() != "test sound"
+        || !lowerImage.open(QIODevice::ReadOnly) || lowerImage.readAll() != "test image")
+        return EXIT_FAILURE;
+    if (!exportPackage(package, grouped, false, false, error)
+        || !importPackage(package, imported.path(), loaded, error)
+        || !loaded.tiles.last().image.isEmpty()
+        || !loaded.tiles.last().children.first().children.first().sound.isEmpty()
+        || !loaded.tiles.last().children.first().children.first().image.isEmpty()
+        || !loaded.upperFolder.tiles.first().children.first().children.first().sound.isEmpty()
+        || !loaded.lowerFolder.tiles.first().image.isEmpty())
+        return EXIT_FAILURE;
+    if (!writeFixture(file, R"({"version":2,"columns":3,"tiles":[{"label":"Old folder","sound":"","image":"","volume":80,"playback":0,"cooldownMs":1000,"children":[]}]})")
+        || !readBoard(file, loaded, error) || !loaded.tiles.first().folder
+        || loaded.upperFolder.label != QStringLiteral("Top_Folder") || !loaded.upperFolder.tiles.isEmpty()
+        || loaded.lowerFolder.label != QStringLiteral("Bottom_Folder") || !loaded.lowerFolder.tiles.isEmpty())
         return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

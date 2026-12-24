@@ -6,6 +6,7 @@ A Voice is a picture-to-sound communication board designed for autistic people. 
 
 - On first launch, try the bundled picture and voiceover tiles. If the bundled media directory is missing, the board starts with sample chimes.
 - Open **Edit mode** to add tiles with your own pictures, sounds, and labels, or use **Import a directory** to bring in WAV and MP3 files.
+- With FFmpeg installed and available on the system path, A Voice can extract embedded MP3 artwork into the active profile's `media/images` directory. Use **Embedded pictures** in Edit mode to browse the extracted artwork and **Extract embedded MP3 pictures** in Settings to scan existing buttons.
 - Use **Layout and appearance** to adjust the grid, tile sizes, and text placement.
 - Create separate profiles for different boards, or export a board as an `.avoice` package with optional pictures and sounds.
 
