@@ -82,6 +82,8 @@ int main()
     Tile nestedFolder{"Fruit"};
     nestedFolder.folder = true;
     nestedFolder.children = {tile};
+    nestedFolder.upperFolder.tiles = {tile};
+    nestedFolder.lowerFolder.label = QStringLiteral("Snacks");
     Tile folder{"Food"};
     folder.folder = true;
     folder.image = tile.image;
@@ -103,6 +105,11 @@ int main()
         || !importPackage(package, imported.path(), loaded, error))
         return EXIT_FAILURE;
     const auto &importedFolder = loaded.tiles.last();
+    const auto &nested = importedFolder.children.first();
+    if (nested.lowerFolder.label != QStringLiteral("Snacks")
+        || !QFile::exists(nested.upperFolder.tiles.first().sound)
+        || nested.upperFolder.tiles.first().sound == tile.sound)
+        return 40;
     const auto &importedTile = importedFolder.children.first().children.first();
     QFile nestedSound(importedTile.sound);
     QFile folderImage(importedFolder.image);

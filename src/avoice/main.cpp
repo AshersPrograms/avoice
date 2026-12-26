@@ -456,7 +456,7 @@ public:
         layout->addLayout(pages);
         connect(backFolder, &QPushButton::clicked, this, [this] {
             if (!folderPath.isEmpty()) {
-                page = folderPath.takeLast() / capacity();
+                page = qMax<qsizetype>(0, folderPath.takeLast()) / capacity();
                 render();
             } else if (screen != BoardScreen::Start) {
                 switchScreen(BoardScreen::Start);
@@ -469,7 +469,9 @@ public:
             if (page + 1 < pageCount()) { ++page; render(); }
         });
         tilesArea->pageSwiped = [this](int direction) {
-            if (direction > 0 && page > 0 && page + 1 == pageCount()) {
+            if (direction < 0 && page == 0 && !folderPath.isEmpty() && folderPath.last() >= 0) {
+                backFolder->click();
+            } else if (direction > 0 && page > 0 && page + 1 == pageCount()) {
                 page = 0;
                 render();
                 tilesArea->horizontalScrollBar()->setValue(tilesArea->horizontalScrollBar()->minimum());
@@ -479,7 +481,15 @@ public:
             }
         };
         tilesArea->verticalSwiped = [this](int direction) {
-            if (folderPath.isEmpty()) {
+            if (!folderPath.isEmpty()) {
+                auto path = folderPath;
+                if (path.last() >= 0)
+                    path.append(direction < 0 ? upperPath : lowerPath);
+                else if ((path.last() == upperPath && direction > 0)
+                         || (path.last() == lowerPath && direction < 0))
+                    path.removeLast();
+                switchScreen(screen, path);
+            } else {
                 const int destination = static_cast<int>(screen) + direction;
                 if (destination >= 0 && destination <= 2)
                     switchScreen(static_cast<BoardScreen>(destination));
@@ -556,7 +566,7 @@ public:
             }
         });
         renameScreenFolderAction = addAction(tr("Rename screen folder…"), {}, [this] {
-            if (screen == BoardScreen::Start)
+            if (!onSideScreen())
                 return;
             Board next = board;
             auto &folder = screenFolder(next);
@@ -607,6 +617,9 @@ public:
     }
 
 private:
+    // Negative path entries select a side screen of the preceding folder.
+    static constexpr qsizetype upperPath = -1;
+    static constexpr qsizetype lowerPath = -2;
     enum class BoardScreen { Upper, Start, Lower };
     struct FolderDestination {
         BoardScreen screen;
@@ -936,16 +949,37 @@ private:
     template<typename BoardType>
     auto screenFolder(BoardType &source) const -> decltype((source.upperFolder))
     {
+        if (!folderPath.isEmpty() && folderPath.last() < 0) {
+            auto path = folderPath;
+            const auto side = path.takeLast();
+            const auto index = path.takeLast();
+            auto &folder = tilesAt(source, path)[index];
+            return side == upperPath ? folder.upperFolder : folder.lowerFolder;
+        }
         return screen == BoardScreen::Upper ? source.upperFolder : source.lowerFolder;
     }
 
     template<typename BoardType>
     auto tilesAt(BoardType &source, const QList<qsizetype> &path) const -> decltype((source.tiles))
     {
-        auto *tiles = screen == BoardScreen::Start ? &source.tiles : &screenFolder(source).tiles;
-        for (const auto index : path)
-            tiles = &(*tiles)[index].children;
+        auto *tiles = &source.tiles;
+        if (screen == BoardScreen::Upper)
+            tiles = &source.upperFolder.tiles;
+        else if (screen == BoardScreen::Lower)
+            tiles = &source.lowerFolder.tiles;
+        for (qsizetype i = 0; i < path.size(); ++i) {
+            auto &folder = (*tiles)[path[i]];
+            if (i + 1 < path.size() && path[i + 1] < 0)
+                tiles = path[++i] == upperPath ? &folder.upperFolder.tiles : &folder.lowerFolder.tiles;
+            else
+                tiles = &folder.children;
+        }
         return *tiles;
+    }
+
+    bool onSideScreen() const
+    {
+        return folderPath.isEmpty() ? screen != BoardScreen::Start : folderPath.last() < 0;
     }
 
     void resetScreenNavigation()
@@ -999,7 +1033,14 @@ private:
                 continue;
             auto childPath = path;
             childPath.append(i);
-            appendFolderChoices(destination, tiles[i].children, childPath, label + QStringLiteral(" / ") + tiles[i].label);
+            const auto childLabel = label + QStringLiteral(" / ") + tiles[i].label;
+            appendFolderChoices(destination, tiles[i].children, childPath, childLabel);
+            childPath.append(upperPath);
+            appendFolderChoices(destination, tiles[i].upperFolder.tiles, childPath,
+                                childLabel + QStringLiteral(" / ") + tiles[i].upperFolder.label);
+            childPath.last() = lowerPath;
+            appendFolderChoices(destination, tiles[i].lowerFolder.tiles, childPath,
+                                childLabel + QStringLiteral(" / ") + tiles[i].lowerFolder.label);
         }
     }
 
@@ -1136,6 +1177,8 @@ private:
             for (auto &tile : tiles) {
                 if (tile.folder) {
                     self(self, tile.children);
+                    self(self, tile.upperFolder.tiles);
+                    self(self, tile.lowerFolder.tiles);
                     continue;
                 }
                 if (!tile.sound.endsWith(QStringLiteral(".mp3"), Qt::CaseInsensitive))
@@ -1298,16 +1341,16 @@ private:
         active.clear();
         lastPress.clear();
         const auto &tiles = tilesAt(std::as_const(board), folderPath);
-        const auto screenHeading = screen == BoardScreen::Start
+        const auto screenHeading = !onSideScreen()
             ? (profileId.isEmpty() ? QString{} : profileName(profileId)) : screenFolder(board).label;
-        const auto heading = folderPath.isEmpty()
+        const auto heading = folderPath.isEmpty() || onSideScreen()
             ? screenHeading
             : tilesAt(std::as_const(board), folderPath.sliced(0, folderPath.size() - 1)).at(folderPath.last()).label;
         title->setText(heading);
         title->setVisible(!heading.isEmpty());
         backFolder->setVisible(!folderPath.isEmpty() || screen != BoardScreen::Start);
         syncFolderChoices();
-        renameScreenFolderAction->setEnabled(editing && screen != BoardScreen::Start);
+        renameScreenFolderAction->setEnabled(editing && onSideScreen());
         page = qBound<qsizetype>(0, page, pageCount() - 1);
         pageLabel->setText(tr("%1 of %2").arg(page + 1).arg(pageCount()));
         previousPage->setEnabled(page > 0);
@@ -1374,7 +1417,8 @@ private:
                     }
                     if (filled)
                         menu.addAction(tile.folder ? tr("Remove folder") : tr("Remove tile"), this, [this, index, tile] {
-                            if (tile.folder && !tile.children.isEmpty()
+                            if (tile.folder && (!tile.children.isEmpty() || !tile.upperFolder.tiles.isEmpty()
+                                                || !tile.lowerFolder.tiles.isEmpty())
                                 && QMessageBox::question(this, tr("Remove folder"), tr("Remove this folder and all its contents?")) != QMessageBox::Yes)
                                 return;
                             Board next = board;
@@ -1673,6 +1717,8 @@ private:
             if (tile.folder) {
                 tile.sound.clear();
                 tile.children = original.children;
+                tile.upperFolder = original.upperFolder;
+                tile.lowerFolder = original.lowerFolder;
             }
             return tile;
         };

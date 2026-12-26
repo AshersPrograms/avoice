@@ -24,6 +24,20 @@ bool canPlay(const Tile &tile, bool busy, qint64 msSinceLastPress)
 }
 
 static bool decodeTiles(const QJsonArray &entries, QList<Tile> &tiles, int version, QString &error)
+;
+
+static bool decodeFolder(const QJsonObject &json, const QString &key, ScreenFolder &folder, int version, QString &error)
+{
+    const auto entry = json.value(key).toObject();
+    folder.label = entry.value("label").toString();
+    if (folder.label.trimmed().isEmpty() || !entry.value("tiles").isArray()) {
+        error = QStringLiteral("This board contains an invalid screen folder.");
+        return false;
+    }
+    return decodeTiles(entry.value("tiles").toArray(), folder.tiles, version, error);
+}
+
+static bool decodeTiles(const QJsonArray &entries, QList<Tile> &tiles, int version, QString &error)
 {
     for (const auto &value : entries) {
         const auto entry = value.toObject();
@@ -39,6 +53,10 @@ static bool decodeTiles(const QJsonArray &entries, QList<Tile> &tiles, int versi
             error = QStringLiteral("This board contains an invalid tile.");
             return false;
         }
+        if (tile.folder && version >= 4
+            && (!decodeFolder(entry, "upperFolder", tile.upperFolder, version, error)
+                || !decodeFolder(entry, "lowerFolder", tile.lowerFolder, version, error)))
+            return false;
         if (tile.folder && !decodeTiles(entry.value("children").toArray(), tile.children, version, error))
             return false;
         tiles.append(tile);
@@ -58,7 +76,7 @@ static bool decodeBoard(const QJsonObject &json, Board &board, QString &error)
     loaded.fixedTileSize = json.value("fixedTileSize").toBool();
     loaded.tileWidth = json.value("tileWidth").toInt(170);
     loaded.tileHeight = json.value("tileHeight").toInt(120);
-    if (version < 1 || version > 3 || !json.value("tiles").isArray()
+    if (version < 1 || version > 4 || !json.value("tiles").isArray()
         || loaded.columns < 1 || loaded.columns > 8 || loaded.rows < 1 || loaded.rows > 8
         || position < 0 || position > static_cast<int>(LabelPosition::Hidden)
         || loaded.fontSize < 8 || loaded.fontSize > 48
@@ -69,18 +87,9 @@ static bool decodeBoard(const QJsonObject &json, Board &board, QString &error)
     }
     if (!decodeTiles(json.value("tiles").toArray(), loaded.tiles, version, error))
         return false;
-    if (version == 3) {
-        const auto decodeFolder = [&](const QString &key, ScreenFolder &folder) {
-            const auto entry = json.value(key).toObject();
-            folder.label = entry.value("label").toString();
-            if (folder.label.trimmed().isEmpty() || !entry.value("tiles").isArray()) {
-                error = QStringLiteral("This board contains an invalid screen folder.");
-                return false;
-            }
-            return decodeTiles(entry.value("tiles").toArray(), folder.tiles, version, error);
-        };
-        if (!decodeFolder(QStringLiteral("upperFolder"), loaded.upperFolder)
-            || !decodeFolder(QStringLiteral("lowerFolder"), loaded.lowerFolder))
+    if (version >= 3) {
+        if (!decodeFolder(json, QStringLiteral("upperFolder"), loaded.upperFolder, version, error)
+            || !decodeFolder(json, QStringLiteral("lowerFolder"), loaded.lowerFolder, version, error))
             return false;
     }
     board = loaded;
@@ -97,6 +106,12 @@ static QJsonArray encodeTiles(const QList<Tile> &entries)
                                 {"cooldownMs", tile.cooldownMs}};
         if (tile.folder)
             entry.insert("children", encodeTiles(tile.children));
+        if (tile.folder) {
+            for (const auto *folder : {&tile.upperFolder, &tile.lowerFolder}) {
+                const auto key = folder == &tile.upperFolder ? "upperFolder" : "lowerFolder";
+                entry.insert(key, QJsonObject{{"label", folder->label}, {"tiles", encodeTiles(folder->tiles)}});
+            }
+        }
         tiles.append(entry);
     }
     return tiles;
@@ -107,7 +122,7 @@ static QJsonObject encodeBoard(const Board &board)
     const auto encodeFolder = [](const ScreenFolder &folder) {
         return QJsonObject{{"label", folder.label}, {"tiles", encodeTiles(folder.tiles)}};
     };
-    return {{"version", 3}, {"columns", board.columns}, {"rows", board.rows}, {"tiles", encodeTiles(board.tiles)},
+    return {{"version", 4}, {"columns", board.columns}, {"rows", board.rows}, {"tiles", encodeTiles(board.tiles)},
             {"upperFolder", encodeFolder(board.upperFolder)}, {"lowerFolder", encodeFolder(board.lowerFolder)},
             {"labelPosition", static_cast<int>(board.labelPosition)}, {"fontSize", board.fontSize},
             {"fixedTileSize", board.fixedTileSize}, {"tileWidth", board.tileWidth}, {"tileHeight", board.tileHeight}};
@@ -147,7 +162,8 @@ template<typename Visitor>
 bool visitTiles(QList<Tile> &tiles, const Visitor &visit)
 {
     for (auto &tile : tiles) {
-        if (!visit(tile) || (tile.folder && !visitTiles(tile.children, visit)))
+        if (!visit(tile) || (tile.folder && (!visitTiles(tile.children, visit)
+            || !visitTiles(tile.upperFolder.tiles, visit) || !visitTiles(tile.lowerFolder.tiles, visit))))
             return false;
     }
     return true;

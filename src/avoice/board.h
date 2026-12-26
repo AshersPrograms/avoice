@@ -5,6 +5,13 @@
 
 enum class Playback { EveryPress, WaitForFinish, Cooldown };
 
+struct Tile;
+
+struct ScreenFolder {
+    QString label;
+    QList<Tile> tiles;
+};
+
 struct Tile {
     QString label;
     QString sound;
@@ -14,14 +21,12 @@ struct Tile {
     int cooldownMs = 1000;
     bool folder = false;
     QList<Tile> children;
+    ScreenFolder upperFolder{QStringLiteral("Top_Folder"), {}};
+    ScreenFolder lowerFolder{QStringLiteral("Bottom_Folder"), {}};
+
 };
 
 enum class LabelPosition { Right, Left, Top, Bottom, Hidden };
-
-struct ScreenFolder {
-    QString label;
-    QList<Tile> tiles;
-};
 
 struct Board {
     QList<Tile> tiles;
